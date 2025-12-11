@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cursos Fysa — Filtrado NextDNS (NSFW marcado)</title>
+<style>
+:root{/*--bg:#f6f7fb;--card:#fff;--line:#ddd;--muted:#666;--nsfw:#ff4d4d*/}
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;margin:20px;background:#f6f7fb}
+h1{text-align:center;margin:0 0 12px}
+.panel{background:#fff;padding:12px;border:1px solid #ddd;border-radius:8px;margin-bottom:12px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+input,select,button{padding:6px;border:1px solid #ccc;border-radius:4px}
+table{width:100%;border-collapse:collapse;background:#fff}
+th,td{padding:8px;border:1px solid #ddd;text-align:left}
+th{background:#f0f0f0}
+.domain-cell{display:flex;align-items:center;gap:6px}
+.favicon{width:16px;height:16px}
+.pagination button{margin:2px;padding:6px 8px;border-radius:4px;cursor:pointer}
+.pagination button.nsfw{background:#ff4d4d;color:white;border-color:#ff4d4d}
+.pagination button.current{font-weight:bold;text-decoration:underline}
+#status{font-size:14px;color:#333;margin-bottom:6px}
+#error{color:#900;background:#fee;padding:8px;border:1px solid #fbb;border-radius:6px;display:none}
+</style>
+</head>
+<body>
+<h1>Cursos Fysa — Viewer</h1>
+<div id="error" class="panel"></div>
+<div id="status" class="panel">Estado: esperando CSV...</div>
+
+<div class="panel">
+  <div class="row">
+    <input type="file" id="fileInput" accept=".csv,.txt">
+    <label>Desde: <input type="datetime-local" id="startTime"></label>
+    <label>Hasta: <input type="datetime-local" id="endTime"></label>
+    <label>Dominio/URL: <input type="text" id="domainFilter" placeholder="filtro"></label>
+    <label>Dispositivo: <input type="text" id="deviceFilter" placeholder="dispositivo"></label>
+    <label>Entradas:<select id="pageSize"><option>50</option><option>100</option><option>300</option><option selected>500</option><option>1000</option></select></label>
+    <label>Ajuste horario (h): <input type="number" id="tzOffset" value="0" step="1" style="width:64px"></label>
+    <label><input type="checkbox" id="showIP"> Ver IP</label>
+    <label><input type="checkbox" id="descToggle"> Descripción</label>
+    <button id="filterBtn">Filtrar</button>
+  </div>
+</div>
+
+<div class="panel">
+  <!-- Top pagination -->
+  <div id="paginationTop" class="row"></div>
+  <table id="logTable"></table>
+  <!-- Bottom pagination -->
+  <div id="paginationBottom" class="pagination" style="margin-top:10px"></div>
+</div>
+
+<script defer>
+// Config y variables
+let allData = [], currentPage = 1, nsfwList = [];
+const adultPatterns = [/porn|sex|xxx|hentai|fetish|erotic/i];
+
+function showError(msg){
+  const e = document.getElementById('error');
+  e.style.display = 'block';
+  e.textContent = msg;
+  console.error(msg);
+}
+
+function status(msg){
+  document.getElementById('status').textContent = 'Estado: ' + msg;
+}
+
+// cargar lista NSFW local
+async function loadNSFW(){
+  try{
+    const res = await fetch('nsfw_domains.txt');
+    if(!res.ok) throw new Error('No se pudo cargar nsfw_domains.txt (HTTP '+res.status+')');
+    const txt = await res.text();
+    nsfwList = txt.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    status('Lista NSFW cargada: ' + nsfwList.length + ' dominios.');
+  } catch(err){
+    showError('Error cargando lista NSFW: ' + err.message);
+  }
+}
+
+// util: obtener host desde URL o valor bruto
+function getHostFromUrl(url){
+  try{ return new URL(url).host; }catch(e){ // si no es URL, probar a limpiar
+    const s = String(url||'').trim().toLowerCase();
+    return s.split('/')[0].replace(/^https?:\/\//,'').replace(/^www\./,'');
+  }
+}
+
+// util: comprobar si host coincide con lista (endsWith)
+function isNSFWHost(host){
+  if(!host) return false;
+  host = host.toLowerCase();
+  for(const d of nsfwList){
+    if(host === d) return true;
+    if(host.endsWith('.' + d)) return true;
+  }
+  return false;
+}
+
+// lector CSV simple (PapaParse no es obligatorio, usamos navegador)
+function sniffDelimiter(text){
+  const sample = text.split(/\r?\n/).slice(0,6).join('\n');
+  const candidates = [',',';','\t','|'];
+  let best = ',', bestCount = 0;
+  for(const ch of candidates){
+    const cnt = (sample.match(new RegExp('\' + ch, 'g')) || []).length;
+    if(cnt > bestCount){ bestCount = cnt; best = ch; }
+  }
+  return best;
+}
+
+function parseCSVText(text){
+  const delim = sniffDelimiter(text);
+  const rows = text.split(/\r?\n/).filter(Boolean).map(line => line.split(delim));
+  if(rows.length < 1) return {headers:[], data:[]};
+  const headers = rows[0].map(h => h.trim());
+  const data = rows.slice(1).map(r => {
+    const obj = {};
+    for(let i=0;i<headers.length;i++){ obj[headers[i]] = r[i]!==undefined ? r[i].trim() : ''; }
+    return obj;
+  });
+  return {headers, data, delim};
+}
+
+function getFirst(obj, names){
+  const keys = Object.keys(obj);
+  for(const n of names){
+    const k = keys.find(x => x.toLowerCase() === n.toLowerCase());
+    if(k && String(obj[k]).trim() !== '') return String(obj[k]).trim();
+  }
+  return '';
+}
+
+function parseTimestamp(raw){
+  if(!raw) return new Date();
+  const n = Number(raw);
+  if(!isNaN(n) && String(raw).length>9) return new Date(n);
+  if(!isNaN(n) && String(raw).length<=10) return new Date(n*1000);
+  const s = String(raw).replace(/\//g,'-');
+  const d = new Date(s);
+  if(!isNaN(d)) return d;
+  return new Date();
+}
+
+function matchesFilters(row){
+  const st = document.getElementById('startTime').valueAsNumber;
+  const et = document.getElementById('endTime').valueAsNumber;
+  const df = (document.getElementById('domainFilter').value||'').toLowerCase();
+  const devf = (document.getElementById('deviceFilter').value||'').toLowerCase();
+  const t = row.ts.getTime();
+  if(st && t < st) return false;
+  if(et && t > et) return false;
+  if(df && !(row.display.toLowerCase().includes(df) || row.host.toLowerCase().includes(df))) return false;
+  if(devf && !row.device.toLowerCase().includes(devf)) return false;
+  return true;
+}
+
+function paginate(arr, page, size){ const start=(page-1)*size; return arr.slice(start, start+size); }
+
+function renderPaginationTop(total, size){
+  const pages = Math.max(1, Math.ceil(total/size));
+  if(currentPage > pages) currentPage = pages;
+  const prevDisabled = currentPage <= 1 ? 'disabled' : '';
+  const nextDisabled = currentPage >= pages ? 'disabled' : '';
+  document.getElementById('paginationTop').innerHTML = `
+    <button ${prevDisabled} onclick="gotoRel(-1)">Pág anterior</button>
+    <span style="margin:0 8px" id="pageInfo">Página ${total?currentPage:0} de ${total?pages:0}</span>
+    <button ${nextDisabled} onclick="gotoRel(1)">Página siguiente</button>
+  `;
+}
+
+function renderPaginationBottom(total, size, filtered){
+  const pages = Math.max(1, Math.ceil(total/size));
+  let html = '';
+  const pagesWithNSFW = new Set();
+  for(let i=0;i<filtered.length;i++){
+    const r = filtered[i];
+    if(isNSFWHost(r.host)) {
+      const p = Math.floor(i/size)+1;
+      pagesWithNSFW.add(p);
+    }
+  }
+  for(let i=1;i<=pages;i++){
+    const isCurrent = i === currentPage;
+    const isNSFW = pagesWithNSFW.has(i);
+    let cls = '';
+    if(isNSFW) cls += 'nsfw';
+    if(isCurrent) cls += ' current';
+    html += `<button class="${cls.trim()}" onclick="gotoPage(${i})">${i}</button>`;
+  }
+  document.getElementById('paginationBottom').innerHTML = filtered.length ? html : '';
+}
+
+function renderTable(){
+  const showIP = document.getElementById('showIP').checked;
+  const showDesc = document.getElementById('descToggle').checked;
+  const size = parseInt(document.getElementById('pageSize').value,10) || 500;
+  const filtered = allData.filter(matchesFilters);
+  window._filtered = filtered;
+  renderPaginationTop(filtered.length, size);
+  renderPaginationBottom(filtered.length, size, filtered);
+  const pageRows = paginate(filtered, currentPage, size);
+  let html = `<tr><th>Hora</th><th>URL / Dominio</th><th>Dispositivo</th>${showIP?'<th>IP</th>':''}${showDesc?'<th>Descripción</th>':''}<th>▶︎</th></tr>`;
+  for(const r of pageRows){
+    const nsfw = isNSFWHost(r.host);
+    const trStyle = nsfw ? 'style="background:#fff0f0"' : '';
+    const desc = r.host ? (r.host.includes('tinder')? 'Citas' : 'Sitio web') : '';
+    html += `<tr ${trStyle}><td>${r.ts.toLocaleString()}</td><td class="domain-cell"><img class="favicon" src="https://www.google.com/s2/favicons?domain=${r.host}" alt=""> <span title="${r.display}">${r.display}</span></td><td>${r.device}</td>${showIP?`<td>${r.ip}</td>`:''}${showDesc?`<td>${desc}</td>`:''}<td style="text-align:center"><button onclick="toggleContext(event,${r._idx})">🕵️</button></td></tr>`;
+  }
+  document.getElementById('logTable').innerHTML = html;
+  status(`Cargadas ${allData.length} filas — ${filtered.length} coinciden con los filtros — mostrando ${pageRows.length}.`);
+  const pages = Math.max(1, Math.ceil(filtered.length / size));
+  const pageHasNSFW = (()=>{
+    const start = (currentPage-1)*size;
+    const end = start + size;
+    for(let i=start;i<Math.min(filtered.length,end);i++) if(isNSFWHost(filtered[i].host)) return true;
+    return false;
+  })();
+  const topBtns = document.querySelectorAll('#paginationTop button');
+  if(topBtns.length === 2){
+    if(pageHasNSFW){ topBtns[0].classList.add('nsfw'); topBtns[1].classList.add('nsfw'); }
+    else { topBtns[0].classList.remove('nsfw'); topBtns[1].classList.remove('nsfw'); }
+  }
+}
+
+window.gotoPage = function(n){ currentPage = n; renderTable(); }
+window.gotoRel = function(d){ currentPage = Math.max(1, currentPage + d); renderTable(); }
+window.toggleContext = function(ev, idx){
+  ev.stopPropagation();
+  const table = document.getElementById('logTable');
+  const rows = Array.from(table.rows);
+  const i = rows.findIndex(r => r.dataset.idx == idx);
+  if(i === -1) return;
+  const next = rows[i+1];
+  if(next && next.classList.contains('context-row')){ next.remove(); return; }
+  const slice = allData.slice(Math.max(0, idx-50), Math.min(allData.length, idx+51));
+  let ctx = '<tr class="context-row"><td colspan="100%">';
+  slice.forEach(r => { ctx += `${r.ts.toLocaleString()} - ${r.display}<br>`; });
+  ctx += '</td></tr>';
+  rows[i].insertAdjacentHTML('afterend', ctx);
+}
+
+document.addEventListener('keydown', (e)=>{ if(e.key === 'Enter'){ e.preventDefault(); document.getElementById('filterBtn').click(); } });
+document.getElementById('filterBtn').addEventListener('click', ()=>{ currentPage = 1; renderTable(); });
+
+// Load NSFW list then setup file input
+loadNSFW().then(()=>{
+  const fi = document.getElementById('fileInput');
+  fi.addEventListener('change', (ev)=>{
+    const f = ev.target.files[0]; if(!f) return;
+    const reader = new FileReader();
+    reader.onload = ()=>{
+      try{
+        const txt = reader.result;
+        const parsed = parseCSVText(txt);
+        if(parsed.data.length === 0){ showError('No se detectaron filas en el CSV. Envíame las primeras lines si persiste.'); return; }
+        allData = [];
+        for(const row of parsed.data){
+          const urlFull = getFirst(row, ['url','request_url','full_url','uri','path','request','Request URI','domain','host']);
+          const hostRaw = getFirst(row, ['domain','host','hostname','request_host','fqdn']);
+          const root = getFirst(row, ['root_domain','eTLDplus1']);
+          const device = getFirst(row, ['device_name','device','device_model','Device Name']);
+          const ip = getFirst(row, ['client_ip','ip','Client IP']);
+          const timeVal = getFirst(row, ['timestamp','time','date','timeStamp','fecha','hora','Time','Date']);
+          const display = urlFull || hostRaw || root || '(sin dato)';
+          const host = hostRaw || getHostFromUrl(urlFull) || root || '';
+          const ts = parseTimestamp(timeVal);
+          allData.push({_idx: allData.length, display, host, device, ip, ts});
+        }
+        currentPage = 1;
+        renderTable();
+      }catch(err){ showError('Error procesando CSV: '+err.message); }
+    };
+    reader.onerror = ()=> showError('No se pudo leer el archivo.');
+    reader.readAsText(f);
+  });
+});
+</script>
+</body>
+</html>
